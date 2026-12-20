@@ -1,0 +1,9 @@
+**
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!LICENSE
+!about.toml
+!licenses.hbs
+!.cargo/config.toml
+!src/**/*.rs

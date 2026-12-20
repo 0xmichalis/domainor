@@ -1,0 +1,30 @@
+name: Edge browser conformance
+
+on:
+  pull_request:
+    paths:
+      - "src/edge/**"
+      - "src/http.rs"
+      - "Cargo.lock"
+      - "tests/edge-browser/**"
+      - "tests/fixtures/edge-browser.json"
+      - ".github/workflows/edge-browser.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser-corpus:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: tests/edge-browser
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npx --no-install playwright install --with-deps chromium firefox webkit
+      - run: node check.mjs

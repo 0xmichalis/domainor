@@ -1,0 +1,106 @@
+[
+  {
+    "name": "relative",
+    "html": "<script src=\"first.js\"></script><script type=\"application/json\">{\"ok\":true}\r\n</script>",
+    "base": "/fixture/index.html",
+    "external": [
+      "/fixture/first.js"
+    ],
+    "loaded": [
+      "/fixture/first.js"
+    ],
+    "inline": [
+      "{\"ok\":true}\n"
+    ]
+  },
+  {
+    "name": "repeated-base",
+    "html": "<base href=\"/approved/\"><base href=\"/unused/\"><script src=\"main.js\"></script>",
+    "base": "/approved/",
+    "external": [
+      "/approved/main.js"
+    ],
+    "loaded": [
+      "/approved/main.js"
+    ],
+    "inline": [],
+    "invalid": 1
+  },
+  {
+    "name": "select-and-template",
+    "html": "<base href=\"/assets/\"><select><option>Label</option><script src=\"active.js\"></script><template><base href=\"/ignored/\"><script src=\"dormant.js\"></script><script type=\"application/json\">{\"dormant\":true}</script></template></select>",
+    "base": "/assets/",
+    "external": [
+      "/assets/active.js",
+      "/assets/dormant.js"
+    ],
+    "loaded": [
+      "/assets/active.js"
+    ],
+    "inline": [
+      "{\"dormant\":true}"
+    ]
+  },
+  {
+    "name": "malformed",
+    "html": "<p>Text</not-a-tag><script src=\"after.js\"></script>",
+    "base": "/fixture/index.html",
+    "external": [
+      "/fixture/after.js"
+    ],
+    "loaded": [
+      "/fixture/after.js"
+    ],
+    "inline": [],
+    "coverage": "page_malformed_html"
+  },
+  {
+    "name": "bom",
+    "bom": true,
+    "contentType": "text/html",
+    "html": "<meta charset=utf-8><script type=\"application/json\">\"café\"</script>",
+    "base": "/fixture/index.html",
+    "external": [],
+    "loaded": [],
+    "inline": [
+      "\"café\""
+    ]
+  },
+  {
+    "name": "meta-only",
+    "contentType": "text/html",
+    "html": "<meta charset=utf-8><script type=\"application/json\">\"café\"</script>",
+    "base": "/fixture/index.html",
+    "external": [],
+    "loaded": [],
+    "inline": [
+      "\"café\""
+    ],
+    "coverage": "page_charset"
+  },
+  {
+    "name": "contradictory-meta",
+    "html": "<meta charset=windows-1252><script type=\"application/json\">\"café\"</script>",
+    "base": "/fixture/index.html",
+    "external": [],
+    "loaded": [],
+    "inline": [
+      "\"café\""
+    ],
+    "coverage": "page_charset"
+  },
+  {
+    "name": "large",
+    "html": "<script src=\"large.js\"></script><main><p>Gallery</p><pre>",
+    "padding": 250000,
+    "tail": "</pre></main>",
+    "base": "/fixture/index.html",
+    "external": [
+      "/fixture/large.js"
+    ],
+    "loaded": [
+      "/fixture/large.js"
+    ],
+    "inline": []
+  }
+]

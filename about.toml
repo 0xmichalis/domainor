@@ -1,0 +1,9 @@
+accepted = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# The private workspace license is shipped separately from third-party notices.
+private = { ignore = true }
+workarounds = ["ring", "rustls"]
+
+[webpki-roots]
+accepted = ["CDLA-Permissive-2.0"]
