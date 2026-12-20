@@ -17,6 +17,6 @@ jobs:
     permissions:
       contents: read
       issues: write
-    uses: 0xmichalis/repo-tooling/.github/workflows/rust-audit.yml@f63c7362ae240ba273adb11b32d114dff2de7f10
+    uses: 0xmichalis/repo-tooling/.github/workflows/rust-audit.yml@5a74fd272e4df46ffdaebfe99a6c457632f6a7c8
     with:
       deny-config: deny.toml
