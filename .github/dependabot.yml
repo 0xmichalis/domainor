@@ -1,4 +1,4 @@
-# Pause routine version-update pull requests.
+# Schedule routine version updates alongside security updates.
 # Dependabot understands SHA-pinned GitHub Actions and rewrites their trailing version comments.
 version: 2
 
@@ -9,7 +9,7 @@ updates:
       interval: weekly
       day: saturday
       time: "06:00"
-    open-pull-requests-limit: 0
+    open-pull-requests-limit: 5
     commit-message:
       prefix: ci
     groups:
@@ -22,7 +22,7 @@ updates:
       interval: weekly
       day: saturday
       time: "06:00"
-    open-pull-requests-limit: 0
+    open-pull-requests-limit: 5
     commit-message:
       prefix: build(deps)
     # Match the publish-age rule in .cargo/config.toml, which Dependabot's Cargo runs also use.
@@ -39,7 +39,7 @@ updates:
       interval: weekly
       day: saturday
       time: "06:00"
-    open-pull-requests-limit: 0
+    open-pull-requests-limit: 5
     commit-message:
       prefix: build(deps)
     ignore:
