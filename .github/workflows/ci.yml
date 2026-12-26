@@ -14,10 +14,10 @@ concurrency:
 
 jobs:
   rust:
-    uses: 0xmichalis/repo-tooling/.github/workflows/rust-ci.yml@5a74fd272e4df46ffdaebfe99a6c457632f6a7c8
+    uses: 0xmichalis/repo-tooling/.github/workflows/rust-ci.yml@700f7edbc589d08c45145deee78f13739cc7d3e7
 
   dockerfile:
-    uses: 0xmichalis/repo-tooling/.github/workflows/dockerfile-lint.yml@5a74fd272e4df46ffdaebfe99a6c457632f6a7c8
+    uses: 0xmichalis/repo-tooling/.github/workflows/dockerfile-lint.yml@700f7edbc589d08c45145deee78f13739cc7d3e7
 
   container:
     name: Domainor image
@@ -26,7 +26,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: 0xmichalis/repo-tooling/.github/workflows/docker-image.yml@5a74fd272e4df46ffdaebfe99a6c457632f6a7c8
+    uses: 0xmichalis/repo-tooling/.github/workflows/docker-image.yml@700f7edbc589d08c45145deee78f13739cc7d3e7
     with:
       image: ghcr.io/${{ github.repository_owner }}/domainor
       smoke-script: tests/container.sh
