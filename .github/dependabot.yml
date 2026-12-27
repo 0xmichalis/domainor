@@ -1,47 +1,31 @@
-# Schedule routine version updates alongside security updates.
 # Dependabot understands SHA-pinned GitHub Actions and rewrites their trailing version comments.
 version: 2
+
+multi-ecosystem-groups:
+  dependencies:
+    schedule:
+      interval: weekly
+      day: saturday
+      time: "06:00"
+    commit-message:
+      prefix: build(deps)
 
 updates:
   - package-ecosystem: github-actions
     directory: "/"
-    schedule:
-      interval: weekly
-      day: saturday
-      time: "06:00"
-    open-pull-requests-limit: 5
-    commit-message:
-      prefix: ci
-    groups:
-      github-actions:
-        patterns: ["*"]
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
 
   - package-ecosystem: cargo
     directory: "/"
-    schedule:
-      interval: weekly
-      day: saturday
-      time: "06:00"
-    open-pull-requests-limit: 5
-    commit-message:
-      prefix: build(deps)
     # Match the publish-age rule in .cargo/config.toml, which Dependabot's Cargo runs also use.
     cooldown:
       default-days: 7
-    groups:
-      cargo-compatible:
-        patterns: ["*"]
-        update-types: ["minor", "patch"]
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
 
   - package-ecosystem: docker
     directory: "/"
-    schedule:
-      interval: weekly
-      day: saturday
-      time: "06:00"
-    open-pull-requests-limit: 5
-    commit-message:
-      prefix: build(deps)
     ignore:
       # Bump the Rust toolchain by hand in Dockerfile and rust-toolchain.toml together.
       - dependency-name: library/rust
@@ -49,3 +33,5 @@ updates:
           - version-update:semver-major
           - version-update:semver-minor
           - version-update:semver-patch
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
