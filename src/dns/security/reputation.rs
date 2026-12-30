@@ -23,15 +23,16 @@ pub(super) async fn observe(resolver: Resolver<'_>, domain: &Domain) -> Assessme
     // The configuration already bounds the apex plus subdomains to 17 names.
     let mut replies = stream::iter(std::iter::once(&domain.name).chain(&domain.subdomains).map(
         |host| async move {
-            let answer = match name(host) {
-                Ok(owner) => resolver.quad9_reputation(&owner).await,
-                Err(code) => Err(code),
+            let owner = name(host);
+            let answer = match &owner {
+                Ok(owner) => resolver.quad9_reputation(owner).await,
+                Err(code) => Err(*code),
             };
-            (host, answer)
+            (host, owner, answer)
         },
     ))
     .buffer_unordered(CONCURRENCY);
-    while let Some((host, answer)) = replies.next().await {
+    while let Some((host, owner, answer)) = replies.next().await {
         let (code, drift, reason) = match answer {
             Ok(None) => continue,
             Ok(Some(reason)) => (BLOCKED, true, reason),
@@ -44,7 +45,7 @@ pub(super) async fn observe(resolver: Resolver<'_>, domain: &Domain) -> Assessme
         };
         let mut finding = Finding::new(code, 1, drift);
         finding.record_name = Some(host.clone());
-        if let Ok(owner) = name(host) {
+        if let Ok(owner) = owner {
             let mut evidence = lookup(&owner, RecordType::A, reason);
             evidence
                 .sources
@@ -53,9 +54,6 @@ pub(super) async fn observe(resolver: Resolver<'_>, domain: &Domain) -> Assessme
         }
         result.findings.push(finding);
     }
-    result
-        .findings
-        .sort_by(|a, b| a.record_name.cmp(&b.record_name));
     result
 }
 

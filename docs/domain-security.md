@@ -85,6 +85,9 @@ quad9_reputation = true
 Domainor sends only these configured names in A queries to
 Quad9's threat-blocking DoH endpoint, independent of the authoritative and
 unfiltered recursive DNS checks. No subscription or API key is required.
+Domainor follows up to 12 CNAMEs within each reply without querying alias
+targets separately. Without a block marker, the reply must include an address
+or negative evidence for the final target to count as verified.
 
 - `quad9_policy_blocked` means Quad9 returned an explicit policy block. The
   finding names the queried host and reports the provider marker: EDE 15, 16 or

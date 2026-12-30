@@ -22,6 +22,7 @@ use crate::net::{DOH_PROVIDERS, QUAD9_PROTECTIVE};
 use crate::report::{LookupEvidence, LookupSource};
 
 const MAX_DNS_BYTES: usize = u16::MAX as usize;
+const MAX_ALIASES: usize = 12;
 pub(super) const MAX_ANSWERS: usize = 128;
 // Hickory stores at most one OPT and one TSIG outside the additional records.
 const MAX_PSEUDO_RECORDS: usize = 2;
@@ -151,7 +152,6 @@ impl<'a> Resolver<'a> {
         question: &Name,
         kind: RecordType,
     ) -> std::result::Result<Resolved, LookupFailure> {
-        const MAX_ALIASES: usize = 12;
         let mut seen = Vec::new();
         let mut name = question.clone();
         for _ in 0..=MAX_ALIASES {
@@ -417,16 +417,22 @@ fn reputation(answer: &Message, owner: &Name) -> Result<Option<&'static str>> {
         {
             Ok(Some("legacy_blocked"))
         }
-        ResponseCode::NoError if answer.metadata.recursion_available => {
-            AnswerData::read(answer, owner, RecordType::A)?;
-            Ok(None)
-        }
-        ResponseCode::NXDomain
-            if answer.metadata.recursion_available
-                && has_soa(answer, |zone| zone.zone_of(owner)) =>
-        {
-            AnswerData::read(answer, owner, RecordType::A)?;
-            Ok(None)
+        ResponseCode::NoError | ResponseCode::NXDomain if answer.metadata.recursion_available => {
+            // Negative proof covers the last CNAME target (RFC 2308 §2.1).
+            // Stay inside this reply so only configured names go to Quad9.
+            let mut seen = Vec::new();
+            let mut current = owner.clone();
+            for _ in 0..=MAX_ALIASES {
+                let Some(next) = AnswerData::read(answer, &current, RecordType::A)?.alias else {
+                    return Ok(None);
+                };
+                seen.push(current);
+                if seen.contains(&next) {
+                    return Err("dns_alias_loop");
+                }
+                current = next;
+            }
+            Err("dns_alias_limit")
         }
         _ => Err("quad9_unverified_response"),
     }
@@ -513,14 +519,13 @@ pub fn owner_set<'a>(
 
 #[cfg(test)]
 mod tests {
-    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::rdata::{A, CNAME, SOA};
     use tokio::net::TcpListener;
 
     use super::*;
 
     #[test]
     fn protective_dns_markers_are_not_normal_recursive_answers() -> Result<()> {
-        use hickory_proto::rr::rdata::SOA;
         let owner = super::super::name("example.test")?;
         let request = message(&owner, RecordType::A, true);
         let make = |code, ra| {
@@ -543,7 +548,7 @@ mod tests {
         );
         assert_eq!(
             reputation(&make(ResponseCode::NXDomain, true), &owner),
-            Err("quad9_unverified_response")
+            Err("dns_missing_negative_proof")
         );
         assert_eq!(
             reputation(&make(ResponseCode::ServFail, true), &owner),
@@ -579,15 +584,16 @@ mod tests {
             (vec![0, 6], Err("quad9_extended_error")),
             (vec![0], Err("quad9_invalid_ede")),
         ] {
-            let mut answer = make(ResponseCode::ServFail, true);
             let mut edns = Edns::new();
             edns.options_mut().insert(EdnsOption::Unknown(15, data));
-            answer.set_edns(edns);
-            let packet = answer.to_vec().map_err(|_| "fixture_encode")?;
-            assert_eq!(
-                reputation(&decode_frame(&request, &packet)?, &owner),
-                expected
-            );
+            for mut answer in [legacy.clone(), make(ResponseCode::ServFail, true)] {
+                answer.set_edns(edns.clone());
+                let packet = answer.to_vec().map_err(|_| "fixture_encode")?;
+                assert_eq!(
+                    reputation(&decode_frame(&request, &packet)?, &owner),
+                    expected
+                );
+            }
         }
         let mut wrong = legacy;
         wrong.metadata.id = request.metadata.id.wrapping_add(1);
@@ -595,6 +601,82 @@ mod tests {
             decode_frame(&request, &wrong.to_vec().map_err(|_| "fixture_encode")?).err(),
             Some("dns_invalid_answer")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn protective_dns_requires_evidence_for_the_final_alias_target() -> Result<()> {
+        let owner = super::super::name("www.example.test")?;
+        let zone = super::super::name("provider.example")?;
+        let target = super::super::name("site.provider.example")?;
+        let mut answer = Message::response(0, OpCode::Query);
+        answer.metadata.recursion_available = true;
+        answer.add_answer(Record::from_rdata(
+            owner.clone(),
+            60,
+            RData::CNAME(CNAME(target.clone())),
+        ));
+        assert_eq!(
+            reputation(&answer, &owner),
+            Err("dns_missing_negative_proof")
+        );
+
+        let mut cycle = answer.clone();
+        cycle.add_answer(Record::from_rdata(
+            target.clone(),
+            60,
+            RData::CNAME(CNAME(owner.clone())),
+        ));
+        assert_eq!(reputation(&cycle, &owner), Err("dns_alias_loop"));
+
+        let mut positive = answer.clone();
+        positive.add_answer(Record::from_rdata(
+            target.clone(),
+            60,
+            RData::A(A::new(192, 0, 2, 1)),
+        ));
+        assert_eq!(reputation(&positive, &owner), Ok(None));
+
+        answer.metadata.response_code = ResponseCode::NXDomain;
+        answer.add_authority(Record::from_rdata(
+            zone.clone(),
+            60,
+            RData::SOA(SOA::new(zone.clone(), zone, 1, 1, 1, 1, 1)),
+        ));
+        assert_eq!(reputation(&answer, &owner), Ok(None));
+        answer.authorities[0].name = owner.clone();
+        assert_eq!(
+            reputation(&answer, &owner),
+            Err("dns_missing_negative_proof")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn protective_dns_bounds_in_packet_aliases() -> Result<()> {
+        let mut answer = Message::response(0, OpCode::Query);
+        answer.metadata.recursion_available = true;
+        let mut target = super::super::name("end.example.test")?;
+        answer.add_answer(Record::from_rdata(
+            target.clone(),
+            60,
+            RData::A(A::new(192, 0, 2, 1)),
+        ));
+        for i in 1..=13 {
+            let owner = super::super::name(&format!("{i}.example.test"))?;
+            answer.add_answer(Record::from_rdata(
+                owner.clone(),
+                60,
+                RData::CNAME(CNAME(target)),
+            ));
+            let expected = if i <= 12 {
+                Ok(None)
+            } else {
+                Err("dns_alias_limit")
+            };
+            assert_eq!(reputation(&answer, &owner), expected);
+            target = owner;
+        }
         Ok(())
     }
 
@@ -804,7 +886,6 @@ mod tests {
     #[tokio::test]
     async fn resolved_lookup_enforces_the_alias_limit() -> Result<()> {
         use crate::test_http::{Fixture, Request};
-        use hickory_proto::rr::rdata::CNAME;
 
         let address = A::new(192, 0, 2, 1);
         let hosts = DOH_PROVIDERS.map(|provider| provider.host);
