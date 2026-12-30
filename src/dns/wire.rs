@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use hickory_proto::op::{Edns, Header, Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinDecoder};
 use reqwest::Client;
@@ -17,7 +18,7 @@ use super::evidence::{
 };
 use crate::http;
 use crate::input::Result;
-use crate::net::DOH_PROVIDERS;
+use crate::net::{DOH_PROVIDERS, QUAD9_PROTECTIVE};
 use crate::report::{LookupEvidence, LookupSource};
 
 const MAX_DNS_BYTES: usize = u16::MAX as usize;
@@ -104,6 +105,16 @@ impl<'a> Resolver<'a> {
         name: &Name,
         kind: RecordType,
     ) -> Result<(Message, Option<AnswerData>)> {
+        let bytes = self.ask_packet(host, packet).await?;
+        let answer = decode(request, &bytes, false)?;
+        let data = match answer.metadata.response_code {
+            ResponseCode::ServFail => None,
+            _ => Some(AnswerData::read(&answer, name, kind)?),
+        };
+        Ok((answer, data))
+    }
+
+    async fn ask_packet(self, host: &str, packet: &[u8]) -> Result<Vec<u8>> {
         let attempt = (Instant::now() + Duration::from_secs(3)).min(self.deadline);
         let http = self
             .client
@@ -119,12 +130,16 @@ impl<'a> Resolver<'a> {
         {
             return Err("recursive_content_type");
         }
-        let answer = decode(request, &response.bytes, false)?;
-        let data = match answer.metadata.response_code {
-            ResponseCode::ServFail => None,
-            _ => Some(AnswerData::read(&answer, name, kind)?),
-        };
-        Ok((answer, data))
+        Ok(response.bytes)
+    }
+
+    pub(super) async fn quad9_reputation(self, owner: &Name) -> Result<Option<&'static str>> {
+        let mut request = message(owner, RecordType::A, true);
+        request.metadata.id = 0;
+        let packet = request.to_vec().map_err(|_| "dns_query_encode")?;
+        let bytes = self.ask_packet(QUAD9_PROTECTIVE.host, &packet).await?;
+        let answer = decode_frame(&request, &bytes)?;
+        reputation(&answer, owner)
     }
 
     pub async fn resolved(self, question: &Name, kind: RecordType) -> Result<Vec<RData>> {
@@ -319,7 +334,7 @@ fn check_header(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn decode(request: &Message, bytes: &[u8], authoritative: bool) -> Result<Message> {
+fn decode_frame(request: &Message, bytes: &[u8]) -> Result<Message> {
     check_header(bytes)?;
     let answer = Message::from_vec(bytes).map_err(|_| "dns_malformed_answer")?;
     let metadata = &answer.metadata;
@@ -328,17 +343,92 @@ fn decode(request: &Message, bytes: &[u8], authoritative: bool) -> Result<Messag
         || metadata.op_code != OpCode::Query
         || metadata.truncation
         || request.queries != answer.queries
-        || (authoritative && !metadata.authoritative)
-        || (!authoritative && !metadata.recursion_available)
         || answer.answers.len() + answer.authorities.len() + answer.additionals.len() > MAX_ANSWERS
     {
         return Err("dns_invalid_answer");
     }
-    match metadata.response_code {
+    Ok(answer)
+}
+
+fn decode(request: &Message, bytes: &[u8], authoritative: bool) -> Result<Message> {
+    let answer = decode_frame(request, bytes)?;
+    if (authoritative && !answer.metadata.authoritative)
+        || (!authoritative && !answer.metadata.recursion_available)
+    {
+        return Err("dns_invalid_answer");
+    }
+    match answer.metadata.response_code {
         ResponseCode::ServFail if !authoritative => Ok(answer),
         ResponseCode::ServFail => Err("dns_servfail"),
         ResponseCode::NoError | ResponseCode::NXDomain => Ok(answer),
         _ => Err("dns_response_code"),
+    }
+}
+
+// Quad9 documents RFC 8914 EDE policy codes and its legacy NXDOMAIN/RA=0
+// response. Never infer a block from NXDOMAIN alone, SERVFAIL, or an outage.
+// Return only fixed evidence tokens; EDE extra text is untrusted and private.
+fn reputation(answer: &Message, owner: &Name) -> Result<Option<&'static str>> {
+    const EDE_OPTION: u16 = 15;
+    let mut policy: Option<&'static str> = None;
+    let mut other_error = false;
+    if let Some(edns) = &answer.edns {
+        for (code, option) in &edns.options().options {
+            if *code != EdnsCode::Unknown(EDE_OPTION) {
+                continue;
+            }
+            let EdnsOption::Unknown(_, bytes) = option else {
+                return Err("quad9_invalid_ede");
+            };
+            let Some(prefix) = bytes.get(..2) else {
+                return Err("quad9_invalid_ede");
+            };
+            let reason = match u16::from_be_bytes([prefix[0], prefix[1]]) {
+                15 => Some("ede_blocked"),
+                16 => Some("ede_censored"),
+                17 => Some("ede_filtered"),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                // A fixed priority makes option ordering irrelevant.
+                policy = Some(policy.map_or(reason, |old| old.min(reason)));
+            } else {
+                other_error = true;
+            }
+        }
+    }
+    if answer.metadata.authoritative {
+        return Err("quad9_invalid_response");
+    }
+    if let Some(reason) = policy {
+        return match answer.metadata.response_code {
+            ResponseCode::NXDomain | ResponseCode::ServFail => Ok(Some(reason)),
+            _ => Err("quad9_invalid_response"),
+        };
+    }
+    if other_error {
+        return Err("quad9_extended_error");
+    }
+    match answer.metadata.response_code {
+        ResponseCode::NXDomain
+            if !answer.metadata.recursion_available
+                && answer.authorities.is_empty()
+                && answer.answers.is_empty() =>
+        {
+            Ok(Some("legacy_blocked"))
+        }
+        ResponseCode::NoError if answer.metadata.recursion_available => {
+            AnswerData::read(answer, owner, RecordType::A)?;
+            Ok(None)
+        }
+        ResponseCode::NXDomain
+            if answer.metadata.recursion_available
+                && has_soa(answer, |zone| zone.zone_of(owner)) =>
+        {
+            AnswerData::read(answer, owner, RecordType::A)?;
+            Ok(None)
+        }
+        _ => Err("quad9_unverified_response"),
     }
 }
 
@@ -427,6 +517,86 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn protective_dns_markers_are_not_normal_recursive_answers() -> Result<()> {
+        use hickory_proto::rr::rdata::SOA;
+        let owner = super::super::name("example.test")?;
+        let request = message(&owner, RecordType::A, true);
+        let make = |code, ra| {
+            let mut answer = Message::response(request.metadata.id, OpCode::Query);
+            answer.add_query(Query::query(owner.clone(), RecordType::A));
+            answer.metadata.response_code = code;
+            answer.metadata.recursion_available = ra;
+            answer
+        };
+        let legacy = make(ResponseCode::NXDomain, false);
+        assert_eq!(reputation(&legacy, &owner), Ok(Some("legacy_blocked")));
+        let packet = legacy.to_vec().map_err(|_| "fixture_encode")?;
+        assert_eq!(
+            decode(&request, &packet, false).err(),
+            Some("dns_invalid_answer")
+        );
+        assert_eq!(
+            reputation(&decode_frame(&request, &packet)?, &owner),
+            Ok(Some("legacy_blocked"))
+        );
+        assert_eq!(
+            reputation(&make(ResponseCode::NXDomain, true), &owner),
+            Err("quad9_unverified_response")
+        );
+        assert_eq!(
+            reputation(&make(ResponseCode::ServFail, true), &owner),
+            Err("quad9_unverified_response")
+        );
+        assert_eq!(
+            reputation(&make(ResponseCode::NoError, false), &owner),
+            Err("quad9_unverified_response")
+        );
+        let mut negative = make(ResponseCode::NXDomain, true);
+        negative.add_authority(Record::from_rdata(
+            owner.clone(),
+            60,
+            RData::SOA(SOA::new(owner.clone(), owner.clone(), 1, 1, 1, 1, 1)),
+        ));
+        assert_eq!(reputation(&negative, &owner), Ok(None));
+        negative.metadata.recursion_available = false;
+        assert_eq!(
+            reputation(&negative, &owner),
+            Err("quad9_unverified_response")
+        );
+        let mut positive = make(ResponseCode::NoError, true);
+        positive.add_answer(Record::from_rdata(
+            owner.clone(),
+            60,
+            RData::A(A::new(192, 0, 2, 1)),
+        ));
+        assert_eq!(reputation(&positive, &owner), Ok(None));
+        for (data, expected) in [
+            (vec![0, 15], Ok(Some("ede_blocked"))),
+            (vec![0, 16], Ok(Some("ede_censored"))),
+            (vec![0, 17], Ok(Some("ede_filtered"))),
+            (vec![0, 6], Err("quad9_extended_error")),
+            (vec![0], Err("quad9_invalid_ede")),
+        ] {
+            let mut answer = make(ResponseCode::ServFail, true);
+            let mut edns = Edns::new();
+            edns.options_mut().insert(EdnsOption::Unknown(15, data));
+            answer.set_edns(edns);
+            let packet = answer.to_vec().map_err(|_| "fixture_encode")?;
+            assert_eq!(
+                reputation(&decode_frame(&request, &packet)?, &owner),
+                expected
+            );
+        }
+        let mut wrong = legacy;
+        wrong.metadata.id = request.metadata.id.wrapping_add(1);
+        assert_eq!(
+            decode_frame(&request, &wrong.to_vec().map_err(|_| "fixture_encode")?).err(),
+            Some("dns_invalid_answer")
+        );
+        Ok(())
+    }
 
     #[test]
     fn header_checks_question_count_and_rejects_oversized_record_counts() -> Result<()> {

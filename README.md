@@ -1,6 +1,6 @@
 # Domainor
 
-Review and monitor your domains’ public security configuration. Domainor checks DNS, DNSSEC, registration and email authentication. Optional checks cover certificate transparency, page scripts and Cloudflare configuration.
+Review and monitor your domains’ public security configuration. Domainor checks DNS, DNSSEC, registration and email authentication. Optional checks cover protective DNS reputation, certificate transparency, page scripts and Cloudflare configuration.
 
 Build from the repository root and set up the domains and their independent evidence sources. [Configuration](docs/operations.md) · [First domain review](docs/domain-security.md#run-your-first-review) · [Evidence](docs/verification.md) · [Edge integrity](docs/edge.md)
 

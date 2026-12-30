@@ -6,7 +6,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::input::Result;
-use crate::net::{DOH_PROVIDERS, PublicHosts};
+use crate::net::{DOH_PROVIDERS, PublicHosts, QUAD9_PROTECTIVE};
 
 pub struct Response {
     pub status: StatusCode,
@@ -30,7 +30,10 @@ pub fn client() -> Result<Client> {
 fn with_bootstrap(mut builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
     // The bootstrap addresses come from the resolver operators. TLS still
     // authenticates each DoH service by its hostname.
-    for resolver in DOH_PROVIDERS {
+    for resolver in DOH_PROVIDERS
+        .iter()
+        .chain(std::iter::once(&QUAD9_PROTECTIVE))
+    {
         let addresses = resolver
             .bootstrap
             .iter()

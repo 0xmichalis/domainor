@@ -89,6 +89,7 @@ pub struct DomainSecurity {
     pub dkim_selectors: BTreeSet<String>,
     pub approved_cas: Option<BTreeSet<String>>,
     pub registry_lock_required: bool,
+    pub quad9_reputation: bool,
     pub registrar_expiry: Option<RegistrarExpiry>,
     pub mta_sts_sha256: Option<String>,
     #[serde(deserialize_with = "quarantine_date")]
@@ -393,6 +394,8 @@ mod tests {
         assert_eq!(domain.subdomains, configured.subdomains);
         assert_eq!(domain.allowed_wildcards, configured.allowed_wildcards);
         assert_eq!(domain.security.sends_mail, configured.security.sends_mail);
+        assert!(!domain.security.quad9_reputation);
+        assert!(!configured.security.quad9_reputation);
         assert_eq!(
             domain.security.dkim_selectors,
             configured.security.dkim_selectors
@@ -484,6 +487,12 @@ mod tests {
             Config::read(&path)
         };
         assert!(load("")?.domains[0].subdomains.is_empty());
+        assert!(!load("")?.domains[0].security.quad9_reputation);
+        assert!(
+            load("security.quad9_reputation=true")?.domains[0]
+                .security
+                .quad9_reputation
+        );
         let nested = load("subdomains=['API.ops.Example.Test.']")?;
         assert_eq!(nested.domains[0].subdomains, ["api.ops.example.test"]);
         for invalid in [

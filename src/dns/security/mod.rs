@@ -1,5 +1,6 @@
 mod dmarc;
 mod mail;
+mod reputation;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -130,11 +131,12 @@ async fn observe_at(
     };
     let resolver = Resolver::new(client, deadline);
     let mut caa = CaaCache::new(resolver);
-    let (validation, registration, issuers, mail) = tokio::join!(
+    let (validation, registration, issuers, mail, reputation) = tokio::join!(
         soa(resolver, &apex),
         assess_registration(client, domain, deadline, now.unix_timestamp()),
         caa.effective(&domain.name),
         assess_mail(client, resolver, domain, &mut result, deadline, now.date()),
+        reputation::observe(resolver, domain),
     );
     if let Some(validation) = result.read_lookup(validation) {
         result.require(validation == Validation::Authenticated, "dnssec_required");
@@ -148,7 +150,8 @@ async fn observe_at(
         );
     }
     result.findings.extend(registration.findings);
-    for code in registration.errors {
+    result.findings.extend(reputation.findings);
+    for code in registration.errors.into_iter().chain(reputation.errors) {
         if !result.errors.contains(&code) {
             result.errors.push(code);
         }
