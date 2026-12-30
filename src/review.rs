@@ -14,6 +14,8 @@ pub struct JsonReport<'a> {
     target: &'a Target,
     #[serde(skip_serializing_if = "Option::is_none")]
     registration_scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quad9_reputation_scope: Option<&'static str>,
     evidence_sources: ReviewSources,
 }
 
@@ -40,6 +42,10 @@ pub fn json_reports<'a>(
                     .registrar_expiry
                     .as_ref()
                     .map(|_| "registrar_expiry_only"),
+                quad9_reputation_scope: domain
+                    .security
+                    .quad9_reputation
+                    .then_some("apex_and_configured_subdomains"),
                 evidence_sources: ReviewSources::new(domain, config),
             })
         })
@@ -73,6 +79,7 @@ enum Control {
     MailAuth,
     Dmarc,
     Dnssec,
+    Reputation,
     Caa,
     Sts,
     Rdap,
@@ -86,6 +93,8 @@ fn control(code: &str, detail: &Value, host: &str) -> Control {
         Control::Dmarc
     } else if code.starts_with("dnssec_") {
         Control::Dnssec
+    } else if code.starts_with("quad9_") {
+        Control::Reputation
     } else if code.starts_with("caa_") {
         Control::Caa
     } else if code.starts_with("mta_sts_") {
@@ -289,6 +298,25 @@ fn write_domain(
     list.guidance(
         "Compare the published delegation with the approved signing and rollover plan.",
         "Confirm a validating resolver authenticates the SOA and the parent DS matches the intended DNSKEY.",
+    )?;
+
+    list.step(
+        "Review protective DNS reputation",
+        "domain and security operators",
+    )?;
+    if domain.security.quad9_reputation {
+        writeln!(
+            list.output,
+            "   Public scan scope — Quad9 threat-blocking DNS for the apex and {} configured subdomains.",
+            domain.subdomains.len()
+        )?;
+        list.evidence(Control::Reputation)?;
+    } else {
+        writeln!(list.output, "   Skipped: quad9_reputation is not enabled.")?;
+    }
+    list.guidance(
+        "Investigate a policy block with Quad9 and review the domain for abuse or misclassification.",
+        "A provider observation is not proof of compromise or safety; compare with independent evidence.",
     )?;
 
     list.step("Confirm certificate issuers", "TLS and DNS operators")?;
@@ -749,14 +777,15 @@ security.approved_cas = []
             "4. Verify DNSSEC",
             "Coverage — dns_insufficient_sources (1)",
             "resolver.test: servfail",
-            "5. Confirm certificate issuers",
+            "5. Review protective DNS reputation",
+            "6. Confirm certificate issuers",
             "effective owner test, issuewild issuer.test",
             "primary and backup path",
-            "6. Review inbound MTA-STS",
+            "7. Review inbound MTA-STS",
             "Informational — mta_sts_not_advertised (1)",
-            "7. Verify registration and account controls",
+            "8. Verify registration and account controls",
             "Coverage — rdap_expiry_unpublished",
-            "8. Review optional CT and edge coverage",
+            "9. Review optional CT and edge coverage",
         ] {
             tail = tail
                 .split_once(marker)

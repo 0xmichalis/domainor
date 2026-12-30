@@ -46,6 +46,17 @@ pub const DOH_PROVIDERS: [DohProvider; 3] = [
     },
 ];
 
+// Separate from DOH_PROVIDERS: filtered answers are not DNS consensus votes.
+pub const QUAD9_PROTECTIVE: DohProvider = DohProvider {
+    host: "dns.quad9.net",
+    bootstrap: &[
+        "9.9.9.9:443",
+        "149.112.112.112:443",
+        "[2620:fe::fe]:443",
+        "[2620:fe::9]:443",
+    ],
+};
+
 const MAX_HOST_ADDRESSES: usize = 16;
 const MAX_RESOLVED_CANDIDATES: usize = 64;
 

@@ -41,6 +41,7 @@ After the owners review their evidence, update the local configuration and rerun
 
 | Signal | What domainor checks |
 | --- | --- |
+| Protective DNS (optional) | Query Quad9's threat-blocking resolver for the apex and configured subdomains. A provider policy block is a finding; an ambiguous or unavailable answer is lost coverage. |
 | DNSSEC | Two validating recursive resolvers agree that the apex SOA is authenticated. An initially unsigned domain produces a finding on the first review. |
 | CAA | Effective CAA includes an `issue` restriction. Every named issuer in `issue` or `issuewild` must appear in the locally approved list. An explicit denial permits no issuance for that property. Unknown issuer approval means incomplete coverage. |
 | Registration | The public registry agrees with the local RDAP reference on the registration. A transfer prohibition must be published. Where registry lock is expected, all three server prohibitions must be present for transfer, update and delete. Expiry warnings start at 90 days. [RDAP approval](verification.md#registration-evidence) |
@@ -69,6 +70,43 @@ registry_lock_required = true
 ```
 
 With `sends_mail` omitted, domainor uses the published SPF profile to choose the sending checks. Set it explicitly to detect an unexpected change of role. Selectors are relative to `_domainkey` and come from your signing configuration or message headers. Supply up to eight. An empty `approved_cas` list permits only explicit denial. For MTA-STS, set `mta_sts_sha256` to the lowercase SHA-256 of the independently approved policy file’s exact bytes. A matching digest verifies what the HTTPS endpoint served from this network.
+
+## Optional protective DNS reputation
+
+Set `quad9_reputation = true` under `[domains.security]` to check the apex and
+up to 16 already configured `subdomains` during `review` and each `security` poll.
+It is off by default.
+
+```toml
+[domains.security]
+quad9_reputation = true
+```
+
+Domainor sends only these configured names in A queries to
+Quad9's threat-blocking DoH endpoint, independent of the authoritative and
+unfiltered recursive DNS checks. No subscription or API key is required.
+Domainor follows up to 12 CNAMEs within each reply without querying alias
+targets separately. Without a block marker, the reply must include an address
+or negative evidence for the final target to count as verified.
+
+- `quad9_policy_blocked` means Quad9 returned an explicit policy block. The
+  finding names the queried host and reports the provider marker: EDE 15, 16 or
+  17, or Quad9's documented legacy NXDOMAIN with recursion unavailable and no
+  answer or authority records. It does not prove that the name is malicious or
+  that the domain was compromised; a CNAME destination may be blocked.
+- `quad9_reputation_unverified` means the provider could not be queried reliably
+  or the result was ambiguous. Ordinary NXDOMAIN with negative DNS proof is not
+  a policy block; an unmarked SERVFAIL is not a block either. Raw EDE text is not
+  saved. An unblocked answer does not prove that the domain is safe or that
+  another protective resolver permits it.
+
+Findings and coverage errors appear in the existing security journal, exit
+status and health/telemetry outcomes. They do not update DNS or mail baselines,
+change resolver settings, or join the unfiltered quorum. Compare a reported
+block against independent evidence before remediation. This is a provider-view
+check, not endpoint protection or a general threat-intelligence feed.
+[Quad9's response markers](https://quad9.net/news/blog/were-updating-our-privacy-policy/)
+· [Quad9 DNS services](https://docs.quad9.net/services/)
 
 ## Temporary DMARC quarantine
 

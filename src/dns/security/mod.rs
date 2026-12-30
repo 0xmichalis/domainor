@@ -1,7 +1,9 @@
 mod dmarc;
 mod mail;
+mod reputation;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 
 use futures_util::{StreamExt, stream};
 use hickory_proto::rr::{Name, RData, RecordType};
@@ -114,6 +116,53 @@ async fn observe_at(
     previous: Option<&Snapshot>,
     now: OffsetDateTime,
 ) -> Assessment {
+    observe_with_reputation(
+        client,
+        domain,
+        deadline,
+        previous,
+        now,
+        reputation::observe(Resolver::new(client, deadline), domain),
+    )
+    .await
+}
+
+async fn observe_with_reputation(
+    client: &Client,
+    domain: &Domain,
+    deadline: Instant,
+    previous: Option<&Snapshot>,
+    now: OffsetDateTime,
+    reputation: impl Future<Output = Assessment>,
+) -> Assessment {
+    // The existing security path includes dependent DMARC authorization lookups.
+    // Do not put an optional reputation query at its intermediate join barrier.
+    let (mut result, reputation) = tokio::join!(
+        observe_security(client, domain, deadline, previous, now),
+        reputation,
+    );
+    result.findings.extend(reputation.findings);
+    for code in reputation.errors {
+        if !result.errors.contains(&code) {
+            result.errors.push(code);
+        }
+    }
+    result.findings.sort_by(|a, b| {
+        a.code
+            .cmp(&b.code)
+            .then_with(|| a.record_name.cmp(&b.record_name))
+    });
+    result.errors.sort_unstable();
+    result
+}
+
+async fn observe_security(
+    client: &Client,
+    domain: &Domain,
+    deadline: Instant,
+    previous: Option<&Snapshot>,
+    now: OffsetDateTime,
+) -> Assessment {
     let mut result = Assessment {
         dmarc_stage: domain
             .security
@@ -164,12 +213,6 @@ async fn observe_at(
         reports.check(resolver, &domain.name, &mut result).await;
         add_dmarc_owner(&mut result.findings[first..], &domain.name);
     }
-    result.findings.sort_by(|a, b| {
-        a.code
-            .cmp(&b.code)
-            .then_with(|| a.record_name.cmp(&b.record_name))
-    });
-    result.errors.sort_unstable();
     result
 }
 
@@ -1574,6 +1617,86 @@ mod tests {
                 assert_eq!(
                     promoted.dmarc_stage.map(|s| s.status),
                     Some(DmarcStageStatus::TargetMet)
+                );
+                Ok(())
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn reputation_does_not_delay_external_dmarc_authorization() -> Result<()> {
+        use tokio::sync::Notify;
+
+        let authorization_started = Arc::new(Notify::new());
+        let mode = Arc::new(AtomicU8::new(0));
+        let fixture = Fixture::start(&DOH_PROVIDERS.map(|p| p.host), {
+            let authorization_started = Arc::clone(&authorization_started);
+            let mode = Arc::clone(&mode);
+            move |request| {
+                reply_with_mail(request, |owner| match owner {
+                    "_dmarc.good.test." => Some(MailReply::Txt("v=DMARC1;p=quarantine;rua=mailto:sentinel-private@private-receiver.example")),
+                    "good.test._report._dmarc.private-receiver.example." => {
+                        if mode.load(Ordering::Relaxed) == 1 {
+                            authorization_started.notify_one();
+                        }
+                        Some(MailReply::Txt("v=DMARC1"))
+                    }
+                    _ => None,
+                })
+            }
+        }).await?;
+        let dir = tempfile::tempdir().map_err(|_| "fixture_directory")?;
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "database='state.sqlite'\n[[domains]]\nname='good.test'\nsecurity.dmarc_quarantine_until='2028-02-29'\n")
+            .map_err(|_| "fixture_config")?;
+        let config = Config::read(&path)?;
+        let mut domains = config.domains;
+        let domain = domains.first_mut().ok_or("fixture_domain")?;
+        let now = Date::from_calendar_date(2028, Month::February, 28)
+            .map_err(|_| "fixture_date")?
+            .midnight()
+            .assume_utc();
+        fixture
+            .run(async {
+                let baseline = observe_at(
+                    &fixture.client,
+                    domain,
+                    Instant::now() + super::super::DOMAIN_BUDGET,
+                    None,
+                    now,
+                )
+                .await;
+                assert!(baseline.errors.is_empty() && baseline.findings.is_empty());
+                assert_eq!(
+                    baseline.dmarc_stage.as_ref().map(|s| s.status),
+                    Some(DmarcStageStatus::Active)
+                );
+                domain.security.quad9_reputation = true;
+                mode.store(1, Ordering::Relaxed);
+                // A stalled reputation check cannot complete until the authorization
+                // lookup starts. The old intermediate join would never reach it.
+                let pending_reputation = async {
+                    authorization_started.notified().await;
+                    Assessment {
+                        errors: vec!["quad9_reputation_unverified"],
+                        ..Assessment::default()
+                    }
+                };
+                let reading = observe_with_reputation(
+                    &fixture.client,
+                    domain,
+                    Instant::now() + super::super::DOMAIN_BUDGET,
+                    baseline.snapshot.as_ref(),
+                    now,
+                    pending_reputation,
+                )
+                .await;
+                assert_eq!(reading.errors, ["quad9_reputation_unverified"]);
+                assert_eq!(reading.findings, baseline.findings);
+                assert_eq!(reading.snapshot, baseline.snapshot);
+                assert_eq!(
+                    reading.dmarc_stage.as_ref().map(|s| s.status),
+                    Some(DmarcStageStatus::Active)
                 );
                 Ok(())
             })
