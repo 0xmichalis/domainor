@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use url::Url;
 
-use super::{MAX_PAGE_BODY, MAX_SCRIPTS, sha256};
+use super::{MAX_PAGE_BODY, MAX_SCRIPTS, nonce::Binding, sha256};
 use crate::input::Result;
 
 const MAX_NODES: usize = 24_000;
@@ -467,6 +467,7 @@ impl<S: TreeSink<Handle = Handle, Output = S>> TreeSink for BoundedDom<S> {
 pub struct Inventory {
     pub external: BTreeMap<Url, usize>,
     pub inline: BTreeMap<String, usize>,
+    pub nonce_matched: bool,
     pub invalid: usize,
     /// Frames, objects, embeds and meta refreshes, whose documents are not checked.
     pub embedded: usize,
@@ -561,9 +562,10 @@ pub fn inventory(
     document: &Url,
     deadline: Instant,
     base_policy: bool,
+    binding: Option<Binding<'_>>,
 ) -> Result<Inventory> {
     let dom = parse_tree(text, deadline, PARSE_CHUNK)?;
-    walk_tree(dom, document, deadline, base_policy)
+    walk_tree(dom, document, deadline, base_policy, binding)
 }
 
 #[cfg(test)]
@@ -575,7 +577,7 @@ fn inventory_with_chunk(
     base_policy: bool,
 ) -> Result<Inventory> {
     let dom = parse_tree(text, deadline, chunk_size)?;
-    walk_tree(dom, document, deadline, base_policy)
+    walk_tree(dom, document, deadline, base_policy, None)
 }
 
 fn walk_tree(
@@ -583,9 +585,12 @@ fn walk_tree(
     document: &Url,
     deadline: Instant,
     mut base_policy: bool,
+    mut binding: Option<Binding<'_>>,
 ) -> Result<Inventory> {
     let mut base = None;
     let mut scripts = 0;
+    let mut inline_position = 0;
+    let mut candidate = None;
     let mut result = Inventory::default();
     let mut base_dependent = 0;
     let mut visited = 0;
@@ -618,6 +623,11 @@ fn walk_tree(
             let html = name.ns == ns!(html);
             let svg = name.ns == ns!(svg);
             let local: &str = name.local.as_ref();
+            if let Some(bound) = &binding
+                && attr(ns!(), "nonce").is_some_and(|value| value != bound.value)
+            {
+                binding = None;
+            }
             if in_select
                 && !(html && matches!(local, "option" | "optgroup" | "hr" | "script" | "template"))
             {
@@ -652,12 +662,15 @@ fn walk_tree(
                     attr(ns!(), "http-equiv"),
                     attr(ns!(), "content"),
                 )?;
-                base_policy |= attr(ns!(), "http-equiv").is_some_and(|value| {
+                if attr(ns!(), "http-equiv").is_some_and(|value| {
                     value
                         .trim_matches(html_space)
                         .eq_ignore_ascii_case("content-security-policy")
-                }) && attr(ns!(), "content")
-                    .is_some_and(|value| has_base_policy(value.as_bytes()));
+                }) {
+                    binding = None;
+                    base_policy |= attr(ns!(), "content")
+                        .is_some_and(|value| has_base_policy(value.as_bytes()));
+                }
             }
             if html
                 && local == "base"
@@ -701,7 +714,20 @@ fn walk_tree(
                             result.invalid += 1;
                         }
                     }
-                    None => *result.inline.entry(inline_digest(&node)).or_default() += 1,
+                    None => {
+                        let eligible = html && !in_template;
+                        inline_position += usize::from(eligible);
+                        if eligible
+                            && let Some(bound) = &binding
+                            && inline_position == bound.position()
+                            && attrs.len() == 1
+                            && attr(ns!(), "nonce") == Some(bound.value)
+                        {
+                            candidate = Some(node.clone());
+                        } else {
+                            *result.inline.entry(inline_digest(&node)).or_default() += 1;
+                        }
+                    }
                 }
             }
             contents = template_contents.borrow().clone();
@@ -721,6 +747,22 @@ fn walk_tree(
     }
     if base_policy {
         result.invalid += base_dependent;
+    }
+    // A later meta policy or conflicting nonce invalidates even an earlier
+    // candidate. On failure retain its raw digest and report the missing approval.
+    if let Some(node) = candidate {
+        if let Some(bound) = binding
+            && let [child] = node.children.borrow().as_slice()
+            && let NodeData::Text { contents } = &child.data
+            && bound.matches(&contents.borrow())
+        {
+            result.nonce_matched = true;
+        } else {
+            *result.inline.entry(inline_digest(&node)).or_default() += 1;
+        }
+        if Instant::now() >= deadline {
+            return Err("deadline_exceeded");
+        }
     }
     Ok(result)
 }
@@ -797,6 +839,7 @@ mod tests {
             document,
             Instant::now() + Duration::from_secs(2),
             false,
+            None,
         )
     }
 
@@ -959,7 +1002,8 @@ mod tests {
                 dom,
                 &https("https://example.test/")?,
                 Instant::now() + Duration::from_secs(2),
-                false
+                false,
+                None
             )?,
             Inventory::default()
         );
@@ -1033,6 +1077,7 @@ mod tests {
                 &url,
                 Instant::now() + Duration::from_secs(2),
                 true,
+                None,
             )?;
             assert_eq!(result.invalid, 0);
         }
@@ -1042,6 +1087,7 @@ mod tests {
             &Url::parse("data:text/html,x").map_err(|_| "test_url")?,
             Instant::now() + Duration::from_secs(2),
             true,
+            None,
         )?;
         assert_eq!(result.invalid, 1);
         Ok(())
@@ -1256,7 +1302,8 @@ mod tests {
                 dom,
                 &https("https://example.test/")?,
                 Instant::now() + Duration::from_secs(2),
-                false
+                false,
+                None
             )?,
             Inventory {
                 inline: BTreeMap::from([(sha256(b"x"), 1)]),
@@ -1285,7 +1332,8 @@ mod tests {
                 dom,
                 &https("https://example.test/")?,
                 Instant::now() + Duration::from_secs(2),
-                false
+                false,
+                None
             )?,
             Inventory::default()
         );
@@ -1445,7 +1493,8 @@ mod tests {
                 dom,
                 &https("https://example.test/")?,
                 Instant::now() - Duration::from_secs(1),
-                false
+                false,
+                None
             )
             .err(),
             Some("deadline_exceeded")

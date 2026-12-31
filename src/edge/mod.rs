@@ -1,5 +1,6 @@
 mod cloudflare;
 mod html;
+mod nonce;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -47,12 +48,15 @@ struct RawPage {
     scripts: BTreeMap<String, String>,
     #[serde(default)]
     inline_sha256: Vec<String>,
+    #[serde(default, deserialize_with = "nonce::approval")]
+    inline_nonce: Option<nonce::Approval>,
 }
 
 struct Page {
     url: Url,
     scripts: BTreeMap<Url, String>,
     inline: BTreeMap<String, usize>,
+    inline_nonce: Option<nonce::Approval>,
 }
 
 struct Manifest {
@@ -79,8 +83,12 @@ impl Manifest {
             if !seen.insert(url.clone()) {
                 return Err("duplicate_manifest_target");
             }
-            if raw.scripts.len() + raw.inline_sha256.len() > MAX_SCRIPTS {
+            let inline_count = raw.inline_sha256.len() + usize::from(raw.inline_nonce.is_some());
+            if raw.scripts.len() + inline_count > MAX_SCRIPTS {
                 return Err("manifest_script_limit");
+            }
+            if let Some(approval) = &raw.inline_nonce {
+                approval.validate(inline_count)?;
             }
             let mut scripts = BTreeMap::new();
             for (url, hash) in raw.scripts {
@@ -94,6 +102,7 @@ impl Manifest {
                 url,
                 scripts,
                 inline,
+                inline_nonce: raw.inline_nonce,
             });
         }
         for entry in &raw.cloudflare {
@@ -269,6 +278,9 @@ async fn check_page(client: &Client, page: Page, deadline: Instant) -> Target {
                     .get_all(reqwest::header::CONTENT_SECURITY_POLICY)
                     .iter()
                     .any(|value| html::has_base_policy(value.as_bytes())),
+                page.inline_nonce
+                    .as_ref()
+                    .and_then(|approval| approval.bind(&response.headers)),
             )
         });
     let mut inventory = match inventory {
@@ -328,7 +340,12 @@ fn inspect_inventory(page: &Page, inventory: &html::Inventory, report: &mut Targ
         inventory.external.values().map(|count| count - 1).sum(),
     );
     report.count("inline_added", excess(&inventory.inline, &page.inline));
-    report.count("inline_missing", excess(&page.inline, &inventory.inline));
+    // A raw digest can never discharge a nonce approval, or vice versa.
+    let nonce_missing = page.inline_nonce.is_some() && !inventory.nonce_matched;
+    report.count(
+        "inline_missing",
+        excess(&page.inline, &inventory.inline) + usize::from(nonce_missing),
+    );
     report.count("embedded_document", inventory.embedded);
 }
 
@@ -546,8 +563,9 @@ mod tests {
                     .unwrap_or("text/html; charset=utf-8")],
                 body.as_bytes(),
             )?;
-            let result = html_text(&response)
-                .and_then(|text| html::inventory(text, &url, Instant::now() + PARSE_BUDGET, false));
+            let result = html_text(&response).and_then(|text| {
+                html::inventory(text, &url, Instant::now() + PARSE_BUDGET, false, None)
+            });
             if let Some(coverage) = fixture.coverage {
                 assert_eq!(result.err(), Some(coverage.as_str()), "{}", fixture.name);
                 continue;
@@ -664,6 +682,7 @@ mod tests {
                         url: https(&format!("https://page.test{path}"))?,
                         scripts: BTreeMap::new(),
                         inline,
+                        inline_nonce: None,
                     };
                     let report = check_page(
                         &fixture.client,
@@ -771,12 +790,14 @@ mod tests {
             url: https("https://example.test/")?,
             scripts: BTreeMap::from([(approved.clone(), sha256(b"a")), (missing, sha256(b"m"))]),
             inline: BTreeMap::from([(sha256(b"before"), 2)]),
+            inline_nonce: None,
         };
         let inventory = html::inventory(
             "<!doctype html><base href=/assets/><script src=a.js></script><script src=a.js></script><script src=extra.js></script><script>before</script><script>after</script>",
             &page.url,
             Instant::now() + Duration::from_secs(2),
             false,
+            None,
         )?;
         let mut report = Target::new("page", None);
         inspect_inventory(&page, &inventory, &mut report);
@@ -918,6 +939,7 @@ mod tests {
                             sha256(b"x"),
                         )]),
                         inline: BTreeMap::new(),
+                        inline_nonce: None,
                     };
                     let report = check_page(
                         &fixture.client,
@@ -1022,6 +1044,7 @@ mod tests {
                         url: https(&format!("https://page.test/{path}"))?,
                         scripts: BTreeMap::new(),
                         inline: BTreeMap::new(),
+                        inline_nonce: None,
                     };
                     let report = check_page(
                         &fixture.client,
