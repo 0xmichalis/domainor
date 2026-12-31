@@ -90,7 +90,9 @@ fn script_nonce(policy: &str) -> Option<&str> {
     let mut nonce = None;
     for directive in policy.split_terminator(';') {
         let mut parts = directive.split_ascii_whitespace();
-        let name = parts.next()?;
+        let Some(name) = parts.next() else {
+            continue;
+        };
         if !name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -286,6 +288,22 @@ mod tests {
                 assert!(approval.bind(&headers(&changed)?).is_none());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_directives_are_skipped_but_their_bytes_stay_pinned() -> Result<()> {
+        let value = STANDARD.encode([1; 16]);
+        let policy = format!(";; script-src 'nonce-{value}'; ; base-uri 'none';;");
+        let mut approval: Approval = serde_json::from_value(rule()).map_err(|_| "test_rule")?;
+        approval.policy_sha256 = sha256(policy.replace(&value, &"\0".repeat(WIDTH)).as_bytes());
+        assert!(approval.bind(&headers(&policy)?).is_some());
+
+        let changed = policy.replace("; ;", ";;");
+        assert_eq!(script_nonce(&changed), Some(value.as_str()));
+        assert!(approval.bind(&headers(&changed)?).is_none());
+        assert!(script_nonce(&format!("{policy} script-src 'self'")).is_none());
+        assert!(script_nonce(";; ;").is_none());
         Ok(())
     }
 
