@@ -69,7 +69,7 @@ impl Approval {
         }
         let policy = header.to_str().ok()?;
         let value = script_nonce(policy)?;
-        let offset = policy.find(SOURCE)? + SOURCE.len();
+        let offset = policy.substr_range(value)?.start;
         if masked_digest(policy, &[offset], value)? != self.policy_sha256 {
             return None;
         }
@@ -83,7 +83,7 @@ impl Approval {
 // Accept a single unambiguous script-src. Pin the rest of the policy byte
 // for byte as well, so unrelated directive or source changes cannot pass.
 fn script_nonce(policy: &str) -> Option<&str> {
-    if policy.contains(',') || policy.to_ascii_lowercase().matches("nonce-").count() != 1 {
+    if policy.contains(',') {
         return None;
     }
     let mut names = BTreeSet::new();
@@ -100,6 +100,15 @@ fn script_nonce(policy: &str) -> Option<&str> {
             return None;
         }
         if name != "script-src" {
+            // Reject other nonce sources, including mixed-case and malformed
+            // ones. A nonce-like substring inside a URL is ordinary policy text.
+            if parts.any(|token| {
+                token
+                    .get(..SOURCE.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SOURCE))
+            }) {
+                return None;
+            }
             continue;
         }
         for token in parts {
@@ -111,7 +120,7 @@ fn script_nonce(policy: &str) -> Option<&str> {
                 continue;
             }
             let value = token.strip_prefix(SOURCE)?.strip_suffix('\'')?;
-            if value.len() != WIDTH || STANDARD.decode(value).ok()?.len() != 16 {
+            if nonce.is_some() || value.len() != WIDTH || STANDARD.decode(value).ok()?.len() != 16 {
                 return None;
             }
             nonce = Some(value);
@@ -177,7 +186,9 @@ mod tests {
     }
 
     fn policy(value: &str) -> String {
-        format!("default-src 'self'; script-src 'self' 'nonce-{value}'; base-uri 'none'")
+        format!(
+            "default-src 'self'; script-src 'self' https://nonce-assets.test 'nonce-{value}'; base-uri 'none'"
+        )
     }
 
     fn rule() -> Value {
@@ -254,6 +265,31 @@ mod tests {
     }
 
     #[test]
+    fn nonce_text_in_urls_stays_literal_in_the_approved_policy() -> Result<()> {
+        let mut approval: Approval = serde_json::from_value(rule()).map_err(|_| "test_rule")?;
+        // The URL contains the exact quoted source from the first rotation.
+        let literal = STANDARD.encode([1; 16]);
+        let path = format!("img-src https://assets.test/'nonce-{literal}'; script-src 'nonce-@'");
+        for template in [
+            "script-src https://files-assets.test 'nonce-@'",
+            "script-src https://nonce-assets.test 'nonce-@'",
+            "script-src 'nonce-@' https://nonce-assets.test",
+            "img-src https://nonce-assets.test; script-src 'nonce-@'",
+            &path,
+        ] {
+            approval.policy_sha256 = sha256(template.replace('@', &"\0".repeat(WIDTH)).as_bytes());
+            for byte in [1, 2] {
+                let policy = template.replace('@', &STANDARD.encode([byte; 16]));
+                assert!(approval.bind(&headers(&policy)?).is_some());
+                let changed = policy.replace("assets.test", "others.test");
+                assert!(script_nonce(&changed).is_some());
+                assert!(approval.bind(&headers(&changed)?).is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_a_single_enforced_approved_script_policy_can_bind() -> Result<()> {
         let value = STANDARD.encode([0; 16]);
         let valid = policy(&value);
@@ -288,7 +324,14 @@ mod tests {
             format!("{valid}; script-src 'self'"),
             format!("{valid}, default-src 'self'"),
             format!("{valid}; style-src 'nonce-{value}'"),
+            format!("style-src 'NONCE-{value}'; {valid}"),
+            format!("{valid}; img-src 'nonce-invalid'"),
             format!("{valid}; bogus@name x"),
+            format!("script-src 'nonce-{value}' 'nonce-{value}'"),
+            format!(
+                "script-src 'nonce-{value}' 'nonce-{}'",
+                STANDARD.encode([1; 16])
+            ),
             format!("script-src 'nonce-{value}' 'NONCE-{value}'"),
             format!("script-src nonce-{value}"),
             format!("script-src 'nonce-{value}"),
