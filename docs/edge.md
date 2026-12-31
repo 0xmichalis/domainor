@@ -37,6 +37,23 @@ Generate page digests from reviewed build artifacts and Cloudflare digests from 
 
 The one-shot command prints a JSON array with each target's kind, host, findings and coverage errors. Exit 0 means clean, 1 means confirmed drift even with coverage errors, and 2 means incomplete coverage without confirmed drift. Enable the edge interval and manifest path to run the same check on a schedule.
 
+## Inline scripts with a response nonce
+
+Exact inline hashes remain the default. A page may replace **one** entry in `inline_sha256` with an `inline_nonce` object alongside that array. The object counts as one script. Keep the raw digests of every other inline script, including duplicates. Older watchers reject the new field.
+
+Prepare these four required fields offline from independently reviewed release artifacts and the intended response policy. Never derive an approval from a served page alone.
+
+| Field | Approved value |
+| --- | --- |
+| `position` | One-based position among inline HTML script elements in tree order, excluding templates, SVG, attributes and external scripts. The selected element must have exactly one attribute, `nonce`. |
+| `offsets` | Increasing list of 1–128 zero-based UTF-8 byte offsets into the parsed script text. Point to the first byte of every nonce value in compact escaped JSON fields such as `{\"nonce\":\"…\"}`. The opening quote of the key must follow `{` or `,` and the closing quote of the value must precede `,` or `}`. |
+| `script_sha256` | Lowercase SHA-256 of that script text with the 24 bytes at each listed offset replaced by 24 zero bytes (NUL). Keep the delimiters, release identifiers, paths and every other byte unchanged. |
+| `policy_sha256` | Lowercase SHA-256 of the entire enforced header value as received by the HTTP client, excluding the header name. Replace only the 24 value bytes of the quoted `script-src` nonce source with 24 NUL bytes. Preserve all remaining bytes, including whitespace and any `nonce-` text in URLs. |
+
+The watcher accepts one ASCII `Content-Security-Policy` header of at most 8 KiB, with unique lowercase directive names and exactly one `'nonce-…'` source across the policy. That source must appear in `script-src`. Other supported script sources are `'self'`, `'strict-dynamic'`, `'wasm-unsafe-eval'` and HTTPS hostnames without wildcards, ports or paths. Multiple policies, a non-template CSP meta element and `script-src-elem` disallow a match. Report-only headers cannot supply the nonce.
+
+The source must encode 16 bytes in canonical padded standard Base64. The selected attribute, every other present nonce attribute and every declared field must match the source exactly. The check cannot establish freshness or randomness. On mismatch the script retains its raw hash and the nonce approval is reported as `inline_missing`. Extra scripts and asset checks still count. Changes to stream boundaries, policy formatting or release bytes require fresh review. Check repeated independent renders and a deliberate one-byte change offline before enabling the approval.
+
 ## Browser conformance tests
 
 The bounded [fixture corpus](../tests/fixtures/edge-browser.json) is shared by the Rust scanner tests and a [Playwright runner](../tests/edge-browser/check.mjs). Each tested browser loads an inert document and empty scripts from a loopback-only server; the runner aborts requests to any other origin. It checks final base URL, parsed script source declarations (including inert templates), inline text and the actual requests the fixture server receives. It does not evaluate arbitrary site code. The production binary and image do not require a browser.
