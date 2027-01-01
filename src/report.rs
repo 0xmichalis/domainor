@@ -47,6 +47,10 @@ pub enum Evidence {
         policy_owner: Option<String>,
         property: CaaProperty,
     },
+    Hsts {
+        owner: String,
+        max_age_seconds: u64,
+    },
     Mail {
         owner: String,
         #[serde(skip_serializing_if = "Option::is_none")]

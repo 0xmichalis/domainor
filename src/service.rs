@@ -33,6 +33,7 @@ const HEALTH_ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Default)]
 struct Counts {
+    hsts: dns::security::hsts::Summary,
     coverage_errors: usize,
     drift_findings: usize,
     baselines_pending: usize,
@@ -43,6 +44,7 @@ struct Counts {
 
 impl Counts {
     fn merge(&mut self, other: Self) {
+        self.hsts.merge(other.hsts);
         self.coverage_errors += other.coverage_errors;
         self.drift_findings += other.drift_findings;
         self.baselines_pending += other.baselines_pending;
@@ -131,6 +133,8 @@ struct HealthReport {
 
 #[derive(Serialize)]
 struct HealthCheck {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hsts: Option<dns::security::hsts::Summary>,
     status: &'static str,
     last_completed_unix: Option<i64>,
     in_flight: bool,
@@ -194,6 +198,7 @@ impl HttpHealth {
             checks.insert(
                 check.name(),
                 HealthCheck {
+                    hsts: (counts.hsts.hosts > 0).then_some(counts.hsts),
                     status,
                     last_completed_unix: report.map(|report| report.at),
                     in_flight: deadline.is_some(),
@@ -456,6 +461,7 @@ impl<T: Serialize + Send + 'static> Observation<T> {
                                 "state_worker_write_unknown" | "state_worker_stopped"
                             ));
                 Counts {
+                    hsts: Default::default(),
                     coverage_errors: coverage_errors + 1,
                     coverage_error: Some(code),
                     drift_findings,
@@ -545,7 +551,7 @@ async fn run_domain(
                     let reading =
                         dns::security::observe(client, domain, domain_deadline, snapshot.as_ref())
                             .await;
-                    return Observation {
+                    let mut counts = Observation {
                         target: None,
                         check,
                         host: Some(domain.name.clone()),
@@ -558,6 +564,8 @@ async fn run_domain(
                     }
                     .persist(store)
                     .await;
+                    counts.hsts = reading.hsts;
+                    return counts;
                 }
                 Err(code) => code,
             }
@@ -1138,6 +1146,80 @@ mod tests {
             intervals: BTreeMap::from([(Check::Dns, Duration::from_secs(5))]),
             store: Persistence::direct(store),
         }
+    }
+
+    #[tokio::test]
+    async fn security_poll_aggregates_hsts_and_journals_per_host_findings() -> Result<()> {
+        use crate::net::DOH_PROVIDERS;
+        use crate::test_http::{Fixture, Request};
+
+        let mut hosts = DOH_PROVIDERS.map(|p| p.host).to_vec();
+        hosts.extend(["good.test", "api.good.test", "other.test"]);
+        let fixture = Fixture::start(&hosts, |request| {
+            let header = match request.host.as_str() {
+                "good.test" => "Strict-Transport-Security: max-age=31536000\r\n",
+                "api.good.test" => "Strict-Transport-Security: max-age=300\r\n",
+                "other.test" => "",
+                _ => return dns::security::tests::reply(request),
+            };
+            Ok(Request::response("404 Not Found", header, b""))
+        })
+        .await?;
+        let mut domains = [
+            Domain::for_review("good.test".into())?,
+            Domain::for_review("other.test".into())?,
+        ];
+        domains[0].subdomains.push("api.good.test".into());
+        for domain in &mut domains {
+            domain.security.hsts = true;
+        }
+
+        let directory = tempfile::tempdir().map_err(|_| "fixture_directory")?;
+        let store = Arc::new(Store::open(&directory.path().join("state.sqlite"))?);
+        let mut health = dns_health(store.clone());
+        let check = Check::Security;
+        health.intervals.insert(check, Duration::from_secs(30));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let counts = run_domains(
+            &domains,
+            check,
+            deadline,
+            &mut Schedule::default(),
+            |domain| run_domain(&fixture.client, &health.store, domain, check, deadline),
+        )
+        .await;
+        health.completed(Completion {
+            check,
+            counts,
+            completed: Instant::now(),
+            at: unix_time(),
+        });
+        let (_, report) = health.status(Instant::now());
+        let json = serde_json::to_value(report).map_err(|_| "fixture_health")?;
+        assert!(json["checks"]["dns"].get("hsts").is_none());
+        assert_eq!(json["checks"]["security"]["status"], "drifted");
+        assert_eq!(
+            json["checks"]["security"]["hsts"],
+            serde_json::json!({
+                "hosts": 3, "failures": 1, "warnings": 1, "min_age_seconds": 300,
+            })
+        );
+        let events = store.events()?;
+        let warning = events
+            .iter()
+            .find(|e| e.finding.code == "hsts_short_max_age")
+            .ok_or("missing_warning")?;
+        assert_eq!(
+            warning.finding.record_name.as_deref(),
+            Some("api.good.test")
+        );
+        assert!(!warning.finding.drift && !warning.coverage_error);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.finding.code == "hsts_missing" && e.finding.drift)
+        );
+        Ok(())
     }
 
     #[test]

@@ -42,6 +42,7 @@ After the owners review their evidence, update the local configuration and rerun
 | Signal | What domainor checks |
 | --- | --- |
 | Protective DNS (optional) | Query Quad9's threat-blocking resolver for the apex and configured subdomains. A provider policy block is a finding; an ambiguous or unavailable answer is lost coverage. |
+| [HSTS](#optional-hsts-monitoring) (optional) | Check the first HTTPS response from each configured host for a valid, active Strict-Transport-Security header. |
 | DNSSEC | Two validating recursive resolvers agree that the apex SOA is authenticated. An initially unsigned domain produces a finding on the first review. |
 | CAA | Effective CAA includes an `issue` restriction. Every named issuer in `issue` or `issuewild` must appear in the locally approved list. An explicit denial permits no issuance for that property. Unknown issuer approval means incomplete coverage. |
 | Registration | The public registry agrees with the local RDAP reference on the registration. A transfer prohibition must be published. Where registry lock is expected, all three server prohibitions must be present for transfer, update and delete. Expiry warnings start at 90 days. [RDAP approval](verification.md#registration-evidence) |
@@ -70,6 +71,33 @@ registry_lock_required = true
 ```
 
 With `sends_mail` omitted, domainor uses the published SPF profile to choose the sending checks. Set it explicitly to detect an unexpected change of role. Selectors are relative to `_domainkey` and come from your signing configuration or message headers. Supply up to eight. An empty `approved_cas` list permits only explicit denial. For MTA-STS, set `mta_sts_sha256` to the lowercase SHA-256 of the independently approved policy file’s exact bytes. A matching digest verifies what the HTTPS endpoint served from this network.
+
+## Optional HSTS monitoring
+
+Set `hsts = true` under `[domains.security]` when the apex and every host in
+`subdomains` should serve HTTPS. Use DNS hostnames without underscores.
+IP addresses are rejected. This check is off by default. Both
+`review` and the scheduled security poll send an HTTPS `GET /` to each host.
+Domainor reads the initial response, including redirects and error pages,
+without following redirects. A policy at the destination cannot mask a
+missing header on the original host.
+
+JSON reviews include `hsts_scope: "apex_and_configured_subdomains"` when
+enabled. Each finding identifies the host in `record_name`. Domainor reports
+the observed lifetime in seconds for warnings and informational findings and omits
+raw header values.
+
+| Checklist result | Meaning |
+| --- | --- |
+| High | `hsts_missing`, `hsts_invalid` (including duplicate headers) and `hsts_disabled` (`max-age=0`) count as drift. Supply one valid header with a positive lifetime. |
+| Warning | `hsts_short_max_age` means the lifetime is positive but below 31,536,000 seconds (one year). Increase it in stages as you verify HTTPS availability. |
+| Informational | `hsts_subdomains_not_included` means the apex policy omits `includeSubDomains`. Verify HTTPS support for every affected subdomain before enabling inheritance. |
+| Coverage | `hsts_unverified` means the HTTPS request failed (including DNS, TLS or deadline failures) or the header value exceeded 4,096 bytes. |
+
+Warnings and informational findings alone leave the exit status and health
+unchanged. Domainor checks each host independently of inherited policies and
+browser preload lists. [HSTS specification](https://www.rfc-editor.org/rfc/rfc6797#section-6.1)
+· [Rollout guidance](https://hstspreload.org/)
 
 ## Optional protective DNS reputation
 
