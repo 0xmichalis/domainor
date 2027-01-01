@@ -96,16 +96,21 @@ pub struct PublicHosts {
 impl Resolve for PublicHosts {
     fn resolve(&self, name: Name) -> Resolving {
         let bootstrap = self.bootstrap.clone();
-        let slot = self.slots.clone().try_acquire_owned();
+        // Security, DNS and edge polls can start together. Keep the concurrency
+        // limit and charge any wait for a slot to the same resolution budget.
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let slots = self.slots.clone();
         Box::pin(async move {
-            let _permit = slot.map_err(|_| io::Error::other("hostname lookup limit"))?;
+            let _permit = tokio::time::timeout_at(deadline, slots.acquire())
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hostname lookup deadline"))?
+                .map_err(|_| io::Error::other("hostname lookup unavailable"))?;
             let host = name.as_str().trim_end_matches('.');
             if !host.contains('.') || host.ends_with(".localhost") || host.ends_with(".local") {
                 return Err(io::Error::other("public hostname required").into());
             }
             let owner = crate::dns::name(host).map_err(io::Error::other)?;
-            let resolver =
-                crate::dns::Resolver::new(&bootstrap, Instant::now() + Duration::from_secs(6));
+            let resolver = crate::dns::Resolver::new(&bootstrap, deadline);
             let (ipv4, ipv6) = tokio::try_join!(
                 resolver.resolved(&owner, RecordType::A),
                 resolver.resolved(&owner, RecordType::AAAA),
@@ -197,14 +202,48 @@ mod tests {
                 .parse::<Name>()
                 .map_err(|_| "fixture_name")
         };
-        let accepted: Vec<_> = resolver
-            .resolve(name()?)
-            .await
-            .map_err(|_| "fixture_resolution")?
-            .collect();
+        let held = resolver.slots.acquire().await.map_err(|_| "fixture_slot")?;
+        let mut queued = resolver.resolve(name()?);
+        tokio::select! {
+            biased;
+            _ = &mut queued => return Err("resolver_did_not_wait"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert!(
+            fixture
+                .requests
+                .lock()
+                .map_err(|_| "fixture_lock")?
+                .is_empty()
+        );
+        drop(held);
+        let accepted: Vec<_> = queued.await.map_err(|_| "fixture_resolution")?.collect();
         assert_eq!(accepted.len(), 2);
         split.store(true, Ordering::Relaxed);
         assert!(resolver.resolve(name()?).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saturated_public_resolver_expires_within_the_lookup_budget() -> Result<()> {
+        let resolver = PublicHosts {
+            bootstrap: crate::http::builder()
+                .build()
+                .map_err(|_| "fixture_client")?,
+            slots: Arc::new(Semaphore::new(0)),
+        };
+        let start = Instant::now();
+        let name = "edge.example.test".parse().map_err(|_| "fixture_name")?;
+        let error = resolver
+            .resolve(name)
+            .await
+            .err()
+            .ok_or("expected_timeout")?;
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::TimedOut)
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(6));
         Ok(())
     }
 

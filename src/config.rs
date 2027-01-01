@@ -90,6 +90,7 @@ pub struct DomainSecurity {
     pub approved_cas: Option<BTreeSet<String>>,
     pub registry_lock_required: bool,
     pub quad9_reputation: bool,
+    pub hsts: bool,
     pub registrar_expiry: Option<RegistrarExpiry>,
     pub mta_sts_sha256: Option<String>,
     #[serde(deserialize_with = "quarantine_date")]
@@ -318,6 +319,16 @@ impl Domain {
         }
         prepare_child_names(&mut self.txt_names, &self.name, "invalid_txt_name")?;
         prepare_child_names(&mut self.subdomains, &self.name, "invalid_subdomain")?;
+        if self.security.hsts {
+            for host in std::iter::once(&self.name).chain(&self.subdomains) {
+                // URL parsing can turn numeric DNS labels into literal IPs,
+                // bypassing the public-host resolver. HSTS requires a DNS name.
+                if host.contains('_') || https(&format!("https://{host}/"))?.domain() != Some(host)
+                {
+                    return Err("invalid_hsts_host");
+                }
+            }
+        }
         let wildcards = std::mem::take(&mut self.allowed_wildcards);
         for wildcard in wildcards {
             let base = wildcard.strip_prefix("*.").ok_or("invalid_wildcard")?;
@@ -493,6 +504,13 @@ mod tests {
                 .security
                 .quad9_reputation
         );
+        assert!(!load("")?.domains[0].security.hsts);
+        assert!(load("security.hsts=true")?.domains[0].security.hsts);
+        assert!(load("subdomains=['_service.example.test']").is_ok());
+        assert_eq!(
+            load("subdomains=['_service.example.test']\nsecurity.hsts=true").err(),
+            Some("invalid_hsts_host")
+        );
         let nested = load("subdomains=['API.ops.Example.Test.']")?;
         assert_eq!(nested.domains[0].subdomains, ["api.ops.example.test"]);
         for invalid in [
@@ -518,6 +536,16 @@ mod tests {
             load(&format!("subdomains=[{names},'one-more.example.test']")).err(),
             Some("invalid_domain_config")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn hsts_requires_a_dns_host() -> Result<()> {
+        for raw in ["127.1", "0x7f.0.0.1", "8.8.8.8", "xn--a.test"] {
+            let mut domain = Domain::for_review(raw.to_owned())?;
+            domain.security.hsts = true;
+            assert!(domain.prepare(Path::new(""), &mut BTreeSet::new()).is_err());
+        }
         Ok(())
     }
 

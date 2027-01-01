@@ -1,4 +1,5 @@
 mod dmarc;
+pub(crate) mod hsts;
 mod mail;
 mod reputation;
 
@@ -41,6 +42,7 @@ pub struct Assessment {
     pub findings: Vec<Finding>,
     pub errors: Vec<&'static str>,
     pub snapshot: Option<Snapshot>,
+    pub hsts: hsts::Summary,
     dmarc_stage: Option<DmarcStage>,
 }
 
@@ -135,17 +137,16 @@ async fn observe_with_reputation(
     now: OffsetDateTime,
     reputation: impl Future<Output = Assessment>,
 ) -> Assessment {
-    // The existing security path includes dependent DMARC authorization lookups.
-    // Do not put an optional reputation query at its intermediate join barrier.
-    let (mut result, reputation) = tokio::join!(
+    // Optional checks must not delay dependent DMARC authorization lookups.
+    let (mut result, reputation, transport) = tokio::join!(
         observe_security(client, domain, deadline, previous, now),
         reputation,
+        hsts::observe(client, domain, deadline),
     );
-    result.findings.extend(reputation.findings);
-    for code in reputation.errors {
-        if !result.errors.contains(&code) {
-            result.errors.push(code);
-        }
+    result.hsts = transport.hsts;
+    for check in [reputation, transport] {
+        result.findings.extend(check.findings);
+        result.errors.extend(check.errors);
     }
     result.findings.sort_by(|a, b| {
         a.code
@@ -153,6 +154,7 @@ async fn observe_with_reputation(
             .then_with(|| a.record_name.cmp(&b.record_name))
     });
     result.errors.sort_unstable();
+    result.errors.dedup();
     result
 }
 
@@ -645,7 +647,7 @@ async fn review_at(client: &Client, domains: &[Domain], now: OffsetDateTime) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::{Check, Config, DomainSecurity, RegistrarExpiry};
     use crate::net::DOH_PROVIDERS;
@@ -731,7 +733,7 @@ mod tests {
         serde_json::json!({"objectClassName":"domain","ldhName":host,"status":["client transfer prohibited"],"events":[{"eventAction":"expiration","eventDate":"2099-01-01T00:00:00Z"}]}).to_string()
     }
 
-    fn reply(request: &Request) -> Result<Vec<u8>> {
+    pub(crate) fn reply(request: &Request) -> Result<Vec<u8>> {
         reply_with_mail(request, |_| None)
     }
 

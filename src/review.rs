@@ -16,6 +16,8 @@ pub struct JsonReport<'a> {
     registration_scope: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     quad9_reputation_scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hsts_scope: Option<&'static str>,
     evidence_sources: ReviewSources,
 }
 
@@ -45,6 +47,10 @@ pub fn json_reports<'a>(
                 quad9_reputation_scope: domain
                     .security
                     .quad9_reputation
+                    .then_some("apex_and_configured_subdomains"),
+                hsts_scope: domain
+                    .security
+                    .hsts
                     .then_some("apex_and_configured_subdomains"),
                 evidence_sources: ReviewSources::new(domain, config),
             })
@@ -81,6 +87,7 @@ enum Control {
     Dnssec,
     Reputation,
     Caa,
+    Hsts,
     Sts,
     Rdap,
     Other,
@@ -97,6 +104,8 @@ fn control(code: &str, detail: &Value, host: &str) -> Control {
         Control::Reputation
     } else if code.starts_with("caa_") {
         Control::Caa
+    } else if code.starts_with("hsts_") {
+        Control::Hsts
     } else if code.starts_with("mta_sts_") {
         Control::Sts
     } else if code.starts_with("rdap_")
@@ -149,8 +158,10 @@ impl<W: Write> Checklist<'_, W> {
                 continue;
             }
             let status = match finding["drift"].as_bool() {
+                Some(true) if section == Control::Hsts => "High",
                 Some(true) => "Finding",
                 _ if self.errors.iter().any(|error| error.as_str() == Some(code)) => "Coverage",
+                Some(false) if code == "hsts_short_max_age" => "Warning",
                 _ => "Informational",
             };
             let count = finding["count"].as_u64().unwrap_or_default();
@@ -202,6 +213,12 @@ fn write_detail(output: &mut impl Write, detail: &Value) -> io::Result<()> {
         return Ok(());
     };
     match detail["kind"].as_str() {
+        Some("hsts") => {
+            if let Some(age) = detail["max_age_seconds"].as_u64() {
+                writeln!(output, "     {owner} HSTS max-age={age} seconds")?;
+            }
+            Ok(())
+        }
         Some("lookup") => {
             write!(output, "     {owner}")?;
             if let Some(record_type) = token(&detail["record_type"]) {
@@ -341,6 +358,28 @@ fn write_domain(
         "Inventory actual issuers and renewal paths for each certificate name, including wildcards, managed services and backup issuers.",
         "Reconcile CA identifiers with issuance logs and a renewal record or controlled renewal test for each primary and backup path before restricting issue or issuewild. Use explicit denial only for names that need no issuance.",
     )?;
+
+    list.step(
+        "Review HTTP Strict Transport Security",
+        "web and TLS operators",
+    )?;
+    if domain.security.hsts {
+        writeln!(
+            list.output,
+            "   Public scan scope — first HTTPS response to GET / on {host} and {} configured subdomains.",
+            domain.subdomains.len()
+        )?;
+        list.evidence(Control::Hsts)?;
+        list.guidance(
+            "Serve one Strict-Transport-Security header on each host, including HTTPS redirects. Increase max-age in stages toward at least one year.",
+            "Check each host before following redirects. Verify HTTPS support across the entire subtree before enabling includeSubDomains.",
+        )?;
+    } else {
+        writeln!(
+            list.output,
+            "   HSTS check skipped. Set hsts = true only if the apex and listed subdomains serve HTTPS."
+        )?;
+    }
 
     list.step("Review inbound MTA-STS", "receiving mail and DNS operators")?;
     writeln!(
@@ -623,6 +662,50 @@ security.approved_cas = []
     }
 
     #[test]
+    fn hsts_review_distinguishes_policy_warnings_from_failed_checks() -> TestResult {
+        let mut domain = Domain::for_review("example.test".into())?;
+        let targets = [Target::new("security", Some(domain.name.clone()))];
+        let report =
+            serde_json::to_value(json_reports(std::slice::from_ref(&domain), None, &targets)?)?;
+        assert!(report[0].get("hsts_scope").is_none());
+        domain.security.hsts = true;
+        domain.subdomains = ["www.example.test", "api.example.test"]
+            .map(str::to_owned)
+            .to_vec();
+        let report =
+            serde_json::to_value(json_reports(std::slice::from_ref(&domain), None, &targets)?)?;
+        assert_eq!(report[0]["hsts_scope"], "apex_and_configured_subdomains");
+
+        let observed = json!({
+            "findings": [
+                {"code": "hsts_short_max_age", "count": 1, "drift": false, "record_name": "example.test",
+                 "details": [{"kind": "hsts", "owner": "example.test", "max_age_seconds": 300,
+                              "header": "sentinel-key"}]},
+                {"code": "hsts_subdomains_not_included", "count": 1, "drift": false, "record_name": "example.test"},
+                {"code": "hsts_missing", "count": 1, "drift": true, "record_name": "www.example.test"},
+                {"code": "hsts_unverified", "count": 1, "drift": false, "record_name": "api.example.test"},
+            ],
+            "coverage_errors": ["hsts_unverified"],
+        });
+        let mut output = Vec::new();
+        write_domain(&mut output, None, &domain, &observed)?;
+        let text = String::from_utf8(output)?;
+        let section = text
+            .split_once("Review HTTP Strict Transport Security")
+            .ok_or("missing HSTS")?
+            .1;
+        assert!(section.contains("example.test and 2 configured subdomains"));
+        assert!(section.contains("Warning — hsts_short_max_age (1) at example.test"));
+        assert!(section.contains("example.test HSTS max-age=300 seconds"));
+        assert!(section.contains("Informational — hsts_subdomains_not_included"));
+        assert!(section.contains("High — hsts_missing (1) at www.example.test"));
+        assert!(section.contains("Coverage — hsts_unverified (1) at api.example.test"));
+        assert_eq!(text.matches("hsts_unverified").count(), 1);
+        assert!(!text.contains("sentinel-key"));
+        Ok(())
+    }
+
+    #[test]
     fn expiry_only_review_discloses_limits_without_printing_the_endpoint() -> TestResult {
         let mut domain = Domain::for_review("example.test".into())?;
         domain.security.registrar_expiry = Some(toml::from_str(
@@ -781,11 +864,13 @@ security.approved_cas = []
             "6. Confirm certificate issuers",
             "effective owner test, issuewild issuer.test",
             "primary and backup path",
-            "7. Review inbound MTA-STS",
+            "7. Review HTTP Strict Transport Security",
+            "HSTS check skipped",
+            "8. Review inbound MTA-STS",
             "Informational — mta_sts_not_advertised (1)",
-            "8. Verify registration and account controls",
+            "9. Verify registration and account controls",
             "Coverage — rdap_expiry_unpublished",
-            "9. Review optional CT and edge coverage",
+            "10. Review optional CT and edge coverage",
         ] {
             tail = tail
                 .split_once(marker)
